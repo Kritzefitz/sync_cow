@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{fence, AtomicPtr, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
+use self::counter::Counter;
+
 #[cfg(test)]
 mod tests;
 
@@ -32,8 +34,8 @@ mod tests;
 pub struct SyncCow<T: Clone> {
     write_lock: Mutex<()>,
     latest: AtomicUsize,
-    atomic_red: (AtomicPtr<Arc<T>>, AtomicUsize),
-    atomic_green: (AtomicPtr<Arc<T>>, AtomicUsize),
+    atomic_red: (AtomicPtr<Arc<T>>, Counter),
+    atomic_green: (AtomicPtr<Arc<T>>, Counter),
 }
 
 const RED: usize = 0;
@@ -83,10 +85,9 @@ impl<T: Clone> SyncCow<T> {
 
         // And wait until any late readers still reading the older ptr finished cloning the Arc
         fence(SeqCst);
-        while old_cnt.load(Relaxed) != 0 {
+        while !old_cnt.check_free(Acquire) {
             std::thread::yield_now();
         }
-        fence(Acquire);
 
         // Now guide all readers to the newly updated Arc
         self.latest.store((latest + 1) % 2, Release);
@@ -121,11 +122,20 @@ impl<T: Clone> SyncCow<T> {
         };
 
         // Notify the writer we're cloning the Arc, so it waits before releasing it.
-        cnt.fetch_add(1, Relaxed);
+        // An overflow of the counter can not realistically happen. The
+        // increment and decrement of the counter both happen inside this
+        // function and this function is not recursive, nor does it execute
+        // caller-controlled code that could allow such recursion, so for each
+        // simultaneous invocation of `read` there must be one thread executing
+        // that `read`, thus to overflow the counter we would need more than
+        // `usize::MAX` simultaneous threads to execute `read`, which seems too
+        // ridiculously unlikely to specifically guard against. However, we do
+        // guard against the possibility of `Arc::clone` panicking, since the
+        // counter is still decremented in the drop of `_cnt_guard`.
+        let _cnt_guard = cnt.increment(Relaxed, Release);
         fence(SeqCst);
-        let arc = unsafe { &*ptr.load(Acquire) }.clone();
-        cnt.fetch_sub(1, Release);
-        arc
+        unsafe { &*ptr.load(Acquire) }.clone()
+        // _cnt_guard is dropped here
     }
 
     pub fn new(obj: T) -> SyncCow<T> {
@@ -135,8 +145,8 @@ impl<T: Clone> SyncCow<T> {
             // moooo
             latest: AtomicUsize::new(0),
             write_lock: Mutex::new(()),
-            atomic_red: (AtomicPtr::new(Box::into_raw(red)), AtomicUsize::new(0)),
-            atomic_green: (AtomicPtr::new(Box::into_raw(green)), AtomicUsize::new(0)),
+            atomic_red: (AtomicPtr::new(Box::into_raw(red)), Counter::new()),
+            atomic_green: (AtomicPtr::new(Box::into_raw(green)), Counter::new()),
         }
     }
 }
@@ -146,5 +156,63 @@ impl<T: Clone> Drop for SyncCow<T> {
         // The Arcs are released Boxes, so we need to make sure they're freed again
         let _ = unsafe { Box::from_raw(self.atomic_red.0.load(Relaxed)) };
         let _ = unsafe { Box::from_raw(self.atomic_green.0.load(Relaxed)) };
+    }
+}
+
+mod counter {
+    use std::sync::atomic::Ordering::{self, Relaxed};
+    use std::sync::atomic::{fence, AtomicUsize};
+
+    pub(crate) struct Counter {
+        count: AtomicUsize,
+    }
+
+    impl Counter {
+        pub const fn new() -> Self {
+            Self {
+                count: AtomicUsize::new(0),
+            }
+        }
+
+        /// Increment the counter using increment_ordering and return a guard
+        /// that decrements the counter when dropped using decrement_ordering.
+        ///
+        /// This does not guard against overflows of the counter. If the caller
+        /// does not want overflows to happen, it needs to guarantee that
+        /// somehow itself.
+        pub fn increment(
+            &self,
+            increment_ordering: Ordering,
+            decrement_ordering: Ordering,
+        ) -> CounterGuard<'_> {
+            self.count.fetch_add(1, increment_ordering);
+            CounterGuard {
+                counter: self,
+                decrement_ordering,
+            }
+        }
+
+        /// Check if the counter is free (i.e. 0). Iff it is, returns true
+        /// and makes sure that success_ordering is used for the load of the
+        /// counter, otherwise returns false and no specific ordering beyond
+        /// Relaxed is guaranteed on the load operation.
+        pub fn check_free(&self, success_ordering: Ordering) -> bool {
+            let is_free = self.count.load(Relaxed) == 0;
+            if is_free && success_ordering != Relaxed {
+                fence(success_ordering);
+            }
+            is_free
+        }
+    }
+
+    pub(crate) struct CounterGuard<'a> {
+        counter: &'a Counter,
+        decrement_ordering: Ordering,
+    }
+
+    impl Drop for CounterGuard<'_> {
+        fn drop(&mut self) {
+            self.counter.count.fetch_sub(1, self.decrement_ordering);
+        }
     }
 }
