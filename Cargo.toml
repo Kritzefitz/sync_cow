@@ -12,6 +12,7 @@ keywords = ["cow", "data-structures", "concurrency", "thread-safety", "runtime-e
 exclude = [".github"]
 
 [dependencies]
+scopeguard = "1.2.0"
 
 [profile.release]
 lto = "fat"

@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{fence, AtomicPtr, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
+use scopeguard::defer;
+
 #[cfg(test)]
 mod tests;
 
@@ -121,11 +123,19 @@ impl<T: Clone> SyncCow<T> {
         };
 
         // Notify the writer we're cloning the Arc, so it waits before releasing it.
+        // We need to take care here, not to overflow the counter, since that
+        // would cause UB in a concurrent call to `edit`. We use `defer` to
+        // ensure that a panic in `Arc::clone` does not leave the counter
+        // spuriously incremented, which could lead to an overflow in the long
+        // run. The only remaining possibility for an overflow to occur would
+        // be if more than `usize::MAX` threads execute `read` simultaneously,
+        // which seems to ridiculously unlikely to specifically guard against.
         cnt.fetch_add(1, Relaxed);
+        defer! {
+            cnt.fetch_sub(1, Release);
+        }
         fence(SeqCst);
-        let arc = unsafe { &*ptr.load(Acquire) }.clone();
-        cnt.fetch_sub(1, Release);
-        arc
+        unsafe { &*ptr.load(Acquire) }.clone()
     }
 
     pub fn new(obj: T) -> SyncCow<T> {
